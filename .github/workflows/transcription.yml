@@ -1,0 +1,53 @@
+name: transcription-temporaire
+on:
+  push:
+    branches: [transcription-tmp]
+    paths: ['.github/workflows/transcription.yml']
+permissions:
+  contents: write
+jobs:
+  tx:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: transcription-tmp }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - name: Install
+        run: |
+          pip install -q faster-whisper
+          python -c "from faster_whisper import WhisperModel; WhisperModel('medium', device='cpu', compute_type='int8')"
+      - name: Echange de clés, transcription, renvoi chiffré
+        run: |
+          set -e
+          git config user.name "transcription-bot"; git config user.email "bot@users.noreply.github.com"
+          umask 077
+          openssl genrsa -out /tmp/runner_priv.pem 3072 2>/dev/null
+          openssl rsa -in /tmp/runner_priv.pem -pubout -out runner_pub.pem 2>/dev/null
+          git add runner_pub.pem && git commit -qm "runner pubkey" && git push -q
+          for i in $(seq 1 180); do
+            git pull -q --rebase || true
+            [ -f audio.tar.enc ] && break
+            sleep 10
+          done
+          [ -f audio.tar.enc ] || { echo "pas d'audio"; exit 1; }
+          openssl pkeyutl -decrypt -inkey /tmp/runner_priv.pem -in audio.key.enc -out /tmp/k
+          mkdir -p /tmp/a && openssl enc -d -aes-256-cbc -pbkdf2 -pass file:/tmp/k -in audio.tar.enc | tar -x -C /tmp/a
+          cat > /tmp/t.py <<'PY'
+          import glob, json, os
+          from faster_whisper import WhisperModel
+          m = WhisperModel('medium', device='cpu', compute_type='int8')
+          out = {}
+          for f in sorted(glob.glob('/tmp/a/*.wav')):
+              segs, _ = m.transcribe(f, language='fr', word_timestamps=True, beam_size=5, vad_filter=False)
+              out[os.path.basename(f)] = [{'start': s.start, 'end': s.end, 'text': s.text,
+                  'words': [{'start': w.start, 'end': w.end, 'word': w.word} for w in s.words]} for s in segs]
+          json.dump(out, open('/tmp/result.json', 'w'), ensure_ascii=False, indent=1)
+          PY
+          sed -i 's/^          //' /tmp/t.py
+          python /tmp/t.py
+          openssl rand -hex 32 > /tmp/k2
+          openssl enc -aes-256-cbc -pbkdf2 -pass file:/tmp/k2 -in /tmp/result.json -out result.json.enc
+          openssl pkeyutl -encrypt -pubin -inkey my_pub.pem -in /tmp/k2 -out result.key.enc
+          git add result.json.enc result.key.enc && git commit -qm "result" && git push -q
